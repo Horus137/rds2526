@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: ANCL-1.0
+# Copyright (c) 2026  jfpereira <d12267@di.uminho.pt> — di.uminho.pt
+# Academic use only · no commercial use · see LICENSE
+# AI-assisted development: Claude (Anthropic)
+#
+# d4 — SFC egress switch (sfc_egress.p4)
+#
+# Port map:
+#   port 1 — d2  (direct / best-effort path)
+#   port 2 — d3  (firewall path, active once sfc_firewall.p4 is deployed)
+#   port 3 — h4  (10.0.2.4)
+#   port 4 — h5  (10.0.2.5)
+#   port 5 — h6  (10.0.2.6)
+#
+# Forward traffic (SFC-encapsulated, from d2 or d3):
+#   sfc_egress.p4 strips the SFC header, then routes on IPv4 dst.
+#
+# Return traffic (plain IPv4, from hosts to subnet 1):
+#   hosts send to gateway 10.0.2.254 → MAC cc:00:00:00:04:01 (static ARP).
+#   sfc_egress.p4 sees no SFC header, routes 10.0.1.0/24 to port 1 (d2).
+
+device: d4
+grpc_addr: "127.0.0.1:50054"
+device_id: 4
+p4info: sfc_egress.p4info.txt
+json: sfc_egress.json
+
+table_entries:
+
+  # ── forward: IPv4 destination → egress port + next-hop MAC ──────────────────
+
+  # Return path: subnet 1 via d2 (port 1).
+  # next-hop MAC = d2 port-2 MAC (the MAC d2 presents on the d2↔d4 link).
+  - table: MyIngress.forward
+    match:
+      hdr.ipv4.dstAddr: ["10.0.1.0", 24]
+    action: MyIngress.do_forward
+    params:
+      port: 1
+      next_hop_mac: "cc:00:00:00:02:02"   # d2 port-2 MAC
+
+  # Subnet 2 host delivery (ports 3-5)
+  - table: MyIngress.forward
+    match:
+      hdr.ipv4.dstAddr: ["10.0.2.4", 32]
+    action: MyIngress.do_forward
+    params:
+      port: 3
+      next_hop_mac: "aa:00:00:00:02:04"   # h4 MAC
+
+  - table: MyIngress.forward
+    match:
+      hdr.ipv4.dstAddr: ["10.0.2.5", 32]
+    action: MyIngress.do_forward
+    params:
+      port: 4
+      next_hop_mac: "aa:00:00:00:02:05"   # h5 MAC
+
+  - table: MyIngress.forward
+    match:
+      hdr.ipv4.dstAddr: ["10.0.2.6", 32]
+    action: MyIngress.do_forward
+    params:
+      port: 5
+      next_hop_mac: "aa:00:00:00:02:06"   # h6 MAC
+
+  # ── mac_rewrite: src MAC per egress port ─────────────────────────────────────
+
+  - table: MyIngress.mac_rewrite
+    match:
+      std_meta.egress_spec: 1
+    action: MyIngress.rewrite_macs
+    params:
+      src_mac: "cc:00:00:00:04:01"   # d4 port-1 MAC (also the gateway MAC for hosts)
+
+  - table: MyIngress.mac_rewrite
+    match:
+      std_meta.egress_spec: 3
+    action: MyIngress.rewrite_macs
+    params:
+      src_mac: "cc:00:00:00:04:03"   # d4 port-3 MAC
+
+  - table: MyIngress.mac_rewrite
+    match:
+      std_meta.egress_spec: 4
+    action: MyIngress.rewrite_macs
+    params:
+      src_mac: "cc:00:00:00:04:04"   # d4 port-4 MAC
+
+  - table: MyIngress.mac_rewrite
+    match:
+      std_meta.egress_spec: 5
+    action: MyIngress.rewrite_macs
+    params:
+      src_mac: "cc:00:00:00:04:05"   # d4 port-5 MAC

@@ -1,0 +1,155 @@
+# SPDX-License-Identifier: ANCL-1.0
+# Copyright (c) 2026  jfpereira <d12267@di.uminho.pt> — di.uminho.pt
+# Academic use only · no commercial use · see LICENSE
+# AI-assisted development: Claude (Anthropic)
+#
+# d2 — SFC ingress router (sfc_ingress.p4)
+#
+# Port map:
+#   port 1 — d1  (subnet 1 access)
+#   port 2 — d4  (direct / best-effort path, 2 ms, 1 % loss)
+#   port 3 — d3  (firewall path, 3 ms + 3 ms, 0 % loss)
+#
+# Classification rules (initial):
+#   ICMP  (proto=1)  → BESTEFFORT (chain 1) → direct path to d4
+#   TCP   (proto=6)  → CONTROLLED (chain 2) → firewall path via d3
+#   UDP   (proto=17) → CRITICAL   (chain 3) → firewall path via d3
+#   other            → BESTEFFORT (default_action in classify table)
+#
+# path_select maps chain_id → egress port.
+# This table is the runtime reconfiguration point: the chain_monitor plugin
+# can redirect a chain to a different port without touching classify rules.
+
+device: d2
+grpc_addr: "127.0.0.1:50052"
+device_id: 2
+p4info: sfc_ingress.p4info.txt
+json: sfc_ingress.json
+
+table_entries:
+
+  # ── classify: source subnet + protocol → chain ──────────────────────────────
+  # LPM on srcAddr matches the whole subnet; exact on protocol picks the chain.
+  # The controller can add per-host overrides with a more-specific /32 prefix.
+
+  - table: MyIngress.classify
+    match:
+      hdr.ipv4.srcAddr: ["10.0.1.0", 24]
+      hdr.ipv4.protocol: 1          # ICMP → best-effort
+    action: MyIngress.set_chain
+    params:
+      chain_id: 1                   # CHAIN_BESTEFFORT
+      service_idx: 1
+      qos: 0                        # QOS_BESTEFFORT
+
+  - table: MyIngress.classify
+    match:
+      hdr.ipv4.srcAddr: ["10.0.1.0", 24]
+      hdr.ipv4.protocol: 6          # TCP → controlled
+    action: MyIngress.set_chain
+    params:
+      chain_id: 2                   # CHAIN_CONTROLLED
+      service_idx: 2
+      qos: 4                        # QOS_CONTROLLED
+
+  - table: MyIngress.classify
+    match:
+      hdr.ipv4.srcAddr: ["10.0.1.0", 24]
+      hdr.ipv4.protocol: 17         # UDP → critical
+    action: MyIngress.set_chain
+    params:
+      chain_id: 3                   # CHAIN_CRITICAL
+      service_idx: 2
+      qos: 8                        # QOS_CRITICAL
+
+  # ── path_select: chain_id → egress port + next-hop MAC ──────────────────────
+  # chain 0 (BYPASS)     → direct to d4 (no SFC header is added by ingress logic)
+  # chain 1 (BESTEFFORT) → direct to d4
+  # chain 2 (CONTROLLED) → via d3 firewall
+  # chain 3 (CRITICAL)   → via d3 firewall
+  #
+  # To reconfigure: controller modifies these entries at runtime.
+  # Example: redirect chain 2 to port 2 (bypass firewall under overload).
+
+  - table: MyIngress.path_select
+    match:
+      meta.chain_id: 0              # BYPASS
+    action: MyIngress.set_egress
+    params:
+      port: 2
+      next_hop_mac: "cc:00:00:00:04:01"   # d4 port-1 MAC
+
+  - table: MyIngress.path_select
+    match:
+      meta.chain_id: 1              # BESTEFFORT
+    action: MyIngress.set_egress
+    params:
+      port: 2
+      next_hop_mac: "cc:00:00:00:04:01"   # d4 port-1 MAC
+
+  - table: MyIngress.path_select
+    match:
+      meta.chain_id: 2              # CONTROLLED
+    action: MyIngress.set_egress
+    params:
+      port: 3
+      next_hop_mac: "cc:00:00:00:03:01"   # d3 port-1 MAC
+
+  - table: MyIngress.path_select
+    match:
+      meta.chain_id: 3              # CRITICAL
+    action: MyIngress.set_egress
+    params:
+      port: 3
+      next_hop_mac: "cc:00:00:00:03:01"   # d3 port-1 MAC
+
+  # ── return_route: subnet 1 hosts ← return traffic from subnet 2 ─────────────
+  # Packets arriving on port 2 (from d4) need individual /32 routes because
+  # d1 is an L2 switch — d2 must set the correct dst MAC for each host.
+
+  - table: MyIngress.return_route
+    match:
+      hdr.ipv4.dstAddr: ["10.0.1.1", 32]
+    action: MyIngress.route_back
+    params:
+      port: 1
+      next_hop_mac: "aa:00:00:00:01:01"   # h1 MAC
+
+  - table: MyIngress.return_route
+    match:
+      hdr.ipv4.dstAddr: ["10.0.1.2", 32]
+    action: MyIngress.route_back
+    params:
+      port: 1
+      next_hop_mac: "aa:00:00:00:01:02"   # h2 MAC
+
+  - table: MyIngress.return_route
+    match:
+      hdr.ipv4.dstAddr: ["10.0.1.3", 32]
+    action: MyIngress.route_back
+    params:
+      port: 1
+      next_hop_mac: "aa:00:00:00:01:03"   # h3 MAC
+
+  # ── mac_rewrite: src MAC per egress port ─────────────────────────────────────
+
+  - table: MyIngress.mac_rewrite
+    match:
+      std_meta.egress_spec: 1
+    action: MyIngress.rewrite_macs
+    params:
+      src_mac: "cc:00:00:00:02:01"   # d2 port-1 MAC
+
+  - table: MyIngress.mac_rewrite
+    match:
+      std_meta.egress_spec: 2
+    action: MyIngress.rewrite_macs
+    params:
+      src_mac: "cc:00:00:00:02:02"   # d2 port-2 MAC
+
+  - table: MyIngress.mac_rewrite
+    match:
+      std_meta.egress_spec: 3
+    action: MyIngress.rewrite_macs
+    params:
+      src_mac: "cc:00:00:00:02:03"   # d2 port-3 MAC

@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: ANCL-1.0
+# Copyright (c) 2026  jfpereira <d12267@di.uminho.pt> — di.uminho.pt
+# Academic use only · no commercial use · see LICENSE
+# AI-assisted development: Claude (Anthropic)
+#
+# d3 — SFC firewall node (sfc_firewall.p4)
+#
+# Port map:
+#   port 1 — d2  (firewall-path ingress)
+#   port 2 — d4  (firewall-path egress, next-hop MAC = cc:00:00:00:04:02)
+#   port 3 — cNF (Docker container, MAC = aa:00:00:00:03:01)
+#
+# Runtime-managed state (NOT in this file):
+#   acl_whitelist — installed and removed by the firewall_manager plugin
+#   bloom filter  — P4 registers, written by the data plane on cNF approval
+#
+# Only the mac_rewrite table needs static entries.
+
+device: d3
+grpc_addr: "127.0.0.1:50053"
+device_id: 3
+p4info: sfc_firewall.p4info.txt
+json: sfc_firewall.json
+
+table_entries:
+
+  # ── mac_rewrite: src MAC per egress port ─────────────────────────────────────
+  # dst MAC is set dynamically (meta.next_hop_mac from the ingress logic).
+
+  - table: MyIngress.mac_rewrite
+    match:
+      std_meta.egress_spec: 2       # toward d4
+    action: MyIngress.rewrite_macs
+    params:
+      src_mac: "cc:00:00:00:03:02"  # d3 port-2 MAC
+
+  - table: MyIngress.mac_rewrite
+    match:
+      std_meta.egress_spec: 3       # toward cNF
+    action: MyIngress.rewrite_macs
+    params:
+      src_mac: "cc:00:00:00:03:03"  # d3 port-3 MAC
